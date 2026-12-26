@@ -1,198 +1,155 @@
-# BIRD
+# Holmes: Evidence-Grounded Root Cause Diagnosis for BGP Anomalies
 
-**BIRD**（BGP Incident Root-cause Detection）是一套脚本优先的 BGP 异常溯源与传播分析流水线。给定前缀与时间窗，它从本地 RIB/UPDATE 转储中提取路径变化，用 DTW + AS 嵌入打分，再按确定性规则生成根因报告；仅在证据歧义时调用一次 LLM。传播阶段对观测到的 root→observer 路径估计链路后验概率。
+Holmes investigates a BGP incident given an IP prefix and a UTC time window. It compares AS paths before and during the incident, checks prefix ownership and AS relationships, and produces a root-cause report. When the report identifies a suitable source AS, Holmes also estimates how the route propagated to observing peers.
 
-BIRD is a script-first pipeline for BGP anomaly root-cause and propagation analysis. Most events are classified without an LLM.
+[![Holmes framework: routing data and an incident window feed preprocessing, evidence extraction, constrained hypothesis generation, replay verification, and final arbitration.](framework.png)](framework.png)
 
-## Pipeline
+*Overview of the Holmes framework from the paper. Click the figure to view it at full resolution.*
 
-```
-prefix, start_time, end_time
-        │
-        ▼
- Step 1  event.json + data/events/<event_name>/
-        │
-        ▼
- Step 2  data-process          → history_rib.csv
-                                 rib_before_incident.csv
-                                 rib_after_incident.csv
-        │
-        ▼
- Step 3  detect-path-change    → paths.json
-        │
-        ▼
- Step 4  path-score (DTW)      → score.json
-        │
-        ▼
- Step 5  RCA extractors        → root_cause_evidence.json
-                                 relationship_validation.json
-                                 ownership.json
-         finalize_report.py    → root_cause_report.json
-        │
-        ▼
- Step 6  propagation-analysis  → propagation_report.json
+This repository (BIRD) supports two workflows: **replay a bundled event** or **analyze your own routing data**. Run the commands below from the repository root with Python 3.10 or later. The setup examples use a Linux shell.
+
+## Quick start: inspect a bundled event
+
+Start with a dry run. It reads the bundled observations without a model API key, raw routing dumps, or a CAIDA topology download.
+
+```bash
+python agent.py --event-name 20241030_1316 --replay-only --dry-run
 ```
 
-Optional flags: `--retrieve` (Chroma 参考案例)、`--archive`（把报告写入向量库）、`--skip-propagation`。
+With the bundled inputs, expect **3 anomalous prefixes and 24 unique observed paths**. Inspect `replay_verify/outputs/reproduction/20241030_1316/resolved_event_inputs.json` for the resolved inputs. This check does not start BGPy or score a diagnosis.
 
-分类顺序（由 `finalize_report.py` 实现，不要手读 CSV 重做）：
+Use both flags for this check. `--replay-only` skips root-cause analysis (RCA); `--dry-run` applies only to the replay drivers.
 
-1. Type-1 hijack（`... A V`，攻击者是倒数第二跳 `A`）
-2. Prefix hijack（精确前缀源 AS 变化，或未授权更具体前缀）
-3. Route leak（源 AS 不变，且关系校验为 `route_leak_candidate`）
-4. Route outage / other
+## Run a simulation
 
-## Repository layout
-
-```
-BIRD_code/
-├── agent.py                         # 主入口：串联 Step 1–6
-├── config.py                        # 从 .env 读取 DASHSCOPE_API_KEY
-├── llm_provider.py                  # DashScope ChatTongyi + embedding（歧义分类 / 检索）
-├── combine_token_reports.py         # 可选：合并 Cursor transcript 与 API token
-├── bgp2vec.py                       # 训练 AS 嵌入，供 path-score 使用
-├── init_bgp_db.py                   # 从 CAIDA pfx2as / rel 文件建 SQLite
-├── create_simple_propagation_report.py
-├── AGENTS.md                        # 给 Agent 用的调用约定（不要把路由数据贴进 prompt）
-├── requirements.txt
-├── skills/
-│   ├── data-process/                # 从本地 dump 抽 RIB / UPDATE
-│   ├── detect-path-change/          # 事件前后 AS_PATH 配对
-│   ├── path-score/                  # DTW 路径差分数
-│   ├── root-cause-analysis/         # 溯源证据、关系校验、所有权、定稿
-│   ├── case-update/                 # 可选：Chroma 归档
-│   └── propagation-analysis/        # 观测路径上的边后验与路径排序
-├── tests/
-├── data/                            # 占位目录；数据库与大规模事件产物不随代码提交
-└── replay_verify/                   # BGPy 历史事件 replay / 反事实 / 错误归因验证
-```
-
-RCA 流水线的 `data/events/`、`bgp.db`、嵌入 `.pkl`、Chroma 索引需自行准备，见 [data/README.md](data/README.md)。Replay 验证的事件输入在 [replay_verify/](replay_verify/README.md)（不含 CAIDA 缓存）。
-
-## Requirements
-
-- Python 3.10+
-- [libbgpstream](https://bgpstream.caida.org/docs/install/pybgpstream)（`pybgpstream` 的系统依赖）
-- 阿里云百炼 / DashScope API Key（仅在需要 LLM 或 `--retrieve` / `--archive` 时）
+Create a virtual environment and install the bundled BGPy package:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-pip install pybgpstream   # 需先安装 libbgpstream-dev / libwandio-dev
-cp .env.example .env      # 填入 DASHSCOPE_API_KEY
+python -m pip install -e ./replay_verify/02_reproduction_code
 ```
 
-## Data you must provide
+Place the event-date CAIDA AS-relationship snapshot in `replay_verify/01_24_anomaly_events/caida_cache/` using the name `CAIDAASGraphCollector_YYYY.MM.01.txt`. These snapshots are not bundled. If a snapshot is missing, BGPy may attempt a network download.
 
-| File | Purpose |
-|------|---------|
-| `data/bgp.db` | 前缀所有权 `pfx2as_*` 与 AS 关系 `rel_*`。将 CAIDA 文件放到 `data/pfx2as/`、`data/rel/` 后运行 `python init_bgp_db.py`。 |
-| `data/embs/<event_name>.pkl` | DTW 用的 AS 向量。`python bgp2vec.py --rib-path <rib.txt> --model-path data/embs/<event_name>.pkl` |
-| `data/ribs/<event_name>/rib/` 与 `.../update/` | 本地 BGP dump。也可用环境变量 `RCA_DUMP_ROOT` 指向已有 dump 根目录。 |
+```bash
+python agent.py --event-name 20241030_1316 --replay-only --replay
+```
 
-`path-score` 会读取 `data/embs/<event_name>.pkl`。没有该文件时无法写出 `score.json`。
+For this example, inspect `simulation_complete.json` and `similarity_vs_real_rib.json` in the same output directory as the dry run. Replay compares simulated routes with observations; agreement alone does not establish the real-world cause.
 
-## Usage
+[The replay dispatcher](replay_verify/invoke.py) selects an event-specific `replay_<id>.py` driver. It uses the three routing CSVs in `data/events/<id>/` if all are present, otherwise it looks under `replay_verify/01_24_anomaly_events/events/<id>/`. A new event needs a matching driver or a supported alias.
+
+To run a different analysis, replace `--replay` with one of these options:
+
+- `--causal`: run paired case and counterfactual tracing.
+- `--counterfactual`: run the counterfactual driver.
+- `--verify`: evaluate incorrect attributions.
+
+Each mode writes to its own subdirectory under `replay_verify/outputs/`. See the [replay guide](replay_verify/README.md) for driver options and output formats.
+
+## Analyze your own incident
+
+### Install dependencies
+
+Use an active Python virtual environment. For raw MRT dumps, install the [BGPStream C library and development dependencies](https://bgpstream.caida.org/docs/install/pybgpstream) before installing `pybgpstream`.
+
+```bash
+python -m pip install -r requirements.txt
+python -m pip install pybgpstream
+```
+
+Set `DASHSCOPE_API_KEY` in the environment or copy `.env.example` to `.env` and set it there. Keep `.env` private. The full [runner](agent.py) requests LLM finalization even when rule-based evidence is available. This sends a summary of the evidence to the configured provider. If the request fails, the report can be labeled `other`; check the report for a provider error before interpreting that label.
+
+### Prepare inputs
+
+Use the same event ID for the routing dumps, the embedding file, and `--event-name`. The example below uses `20080224_1800`. The raw dumps, lookup database, and trained embeddings are not part of the replay example.
+
+1. **Routing observations.** Put RIB snapshots in `data/ribs/20080224_1800/rib/` and UPDATE files in `data/ribs/20080224_1800/updates/`. The extractor looks for snapshot timestamps in the interval `[start − 16 h, start − 8 h)`. For this example, `bview.20080224.0800` falls inside that window. Include UPDATEs from the six hours before the start through the end of the incident. Set `RCA_DUMP_ROOT` to use a different parent directory for the event folders.
+2. **Ownership and relationships.** Put `*.pfx2as` files with `YYYYMMDD-HHMM` in their names in `data/pfx2as/` and dated CAIDA relationship files such as `YYYYMMDD.as-rel2.txt.bz2` in `data/rel/`. Run `python init_bgp_db.py` to build `data/bgp.db`. Check that the import reports both prefix and relationship tables.
+3. **AS embeddings.** Use a headerless, pipe-delimited RIB text export with the AS path in the seventh field. Replace `rib.txt` below with your export, not a binary MRT snapshot. The trainer reuses an existing model at the specified path. Only load trusted pickle files.
+
+```bash
+mkdir -p data/embs
+python bgp2vec.py --rib-path rib.txt --model-path data/embs/20080224_1800.pkl
+```
+
+### Run RCA
 
 ```bash
 python agent.py \
-  --prefix "208.65.152.0/22" \
+  --event-name 20080224_1800 \
+  --prefix 208.65.152.0/22 \
   --start-time "2008-02-24 18:00:00" \
   --end-time "2008-02-24 22:00:00"
 ```
 
-可选参数：
+The runner stores the active input in `event.json` at the repository root. Run one incident at a time per checkout. If you change the prefix or time window, use a new event ID to avoid reusing stale CSVs. `--force` deletes selected existing event outputs before rerunning extraction.
 
-| Flag | Meaning |
-|------|---------|
-| `--event-name YYYYMMDD_HHmm` | 事件目录名；默认由 `start_time` 生成 |
-| `--force` | 删除该事件已有步骤产物后重跑 |
-| `--retrieve` | 定稿前从 Chroma 取 1 条参考案例 |
-| `--archive` | 把 `root_cause_report.json` 写入 Chroma |
-| `--skip-propagation` | 跳过传播分析 |
-| `--replay` | RCA 之后跑对应事件的 BGPy 结构 replay |
-| `--verify` | RCA 之后跑错误归因（misattribution）验证 |
-| `--causal` | RCA 之后跑因果 Case / counterfactual |
-| `--counterfactual` | RCA 之后跑反事实对照 |
-| `--replay-only` | 跳过 RCA，只跑上面的 replay/verify |
-| `--dry-run` | 传给 BGPy：只解析输入，不加载拓扑 |
-| `--cursor-transcript path.jsonl` | 合并 Cursor 会话 token 统计 |
+Use `--skip-propagation` for RCA alone. With a Chroma case index, `--retrieve` looks up a reference case before finalization and `--archive` indexes the resulting report. Run `python agent.py --help` for all options.
 
-单步运行（需已有 `event.json`）：
+### Inspect the results
+
+Start with `data/events/20080224_1800/root_cause_report.json`. Look for `anomaly_type`, `root_cause`, and `description`. The event directory also contains the evidence used to produce the report:
+
+- [Data processing](skills/data-process/) extracts `history_rib.csv`, `rib_before_incident.csv`, and `rib_after_incident.csv`. The last file contains announcements **during** the event window, from the start time up to but excluding the end time.
+- [Path matching](skills/detect-path-change/detect_change.py) writes `paths.json`. [Path scoring](skills/path-score/path_score.py) uses dynamic time warping over AS embeddings and writes ranked pairs to `score.json` when there are scorable paths.
+- [Root-cause analysis](skills/root-cause-analysis/) writes `root_cause_evidence.json`, `relationship_validation.json`, and `ownership.json` before finalizing the report.
+- [Propagation analysis](skills/propagation-analysis/propagation-analysis.py) writes edge probabilities and path rankings to `propagation_report.json` on success. If it is missing, check the propagation log and the source AS in the root-cause report. The runner can finish even if propagation fails.
+
+The repository root also contains `stage_durations_report.json` and, after a full RCA run, `token_usage_report.json`.
+
+## Explore an existing diagnosis
+
+The following example runs without an API key or a topology download. It uses the bundled observation CSVs, `score.json` and `root_cause_report.json` for one incident. Use a fresh working directory so the example does not overwrite an RCA run.
 
 ```bash
-python skills/data-process/history_rib.py
-python skills/data-process/rib_before_incident.py
-python skills/data-process/rib_after_incident.py
-python skills/detect-path-change/detect_change.py
-python skills/path-score/path_score.py
-python skills/root-cause-analysis/extended_rca.py --event-name <id> --project-root .
-python skills/root-cause-analysis/validate_relationships.py --event-name <id> --project-root .
-python skills/root-cause-analysis/lookup_ownership.py --event-name <id> --project-root .
-python skills/root-cause-analysis/finalize_report.py --event-name <id> --project-root .
-python skills/propagation-analysis/propagation-analysis.py --event-name <id> --project-root .
-python replay_verify/invoke.py --event-name <id> --mode replay --dry-run
+python -m pip install numpy scipy
+event=20151204_1930
+work=$(mktemp -d)
+mkdir -p "$work/data/events"
+cp -R "replay_verify/01_24_anomaly_events/events/$event" "$work/data/events/"
+python experiments/multi-vp-propagation/analyze.py --project-root "$work" --event-name "$event"
+python -m replay_verify --project-root "$work" --event-name "$event" --dry-run
 ```
 
-Agent 调度约定见 [AGENTS.md](AGENTS.md)：只传前缀与时间，不要把 RIB/UPDATE 或 `paths.json` 贴进对话。
+- [Multi-VP analysis](experiments/multi-vp-propagation/analyze.py) estimates edge probabilities and ranks observed paths. Inspect `$work/data/events/$event/multi_vp/propagation_probability_report.json`. The optional `collect.py` requires `pybgpstream` to collect additional observations.
+- [Candidate arbitration](replay_verify/arbitration.py) reads the reported AS and ranked path changes. The dry run prepares five candidates for this example and writes `$work/data/events/$event/verification_report.dryrun.json`. It does not run simulations or produce a scored decision.
 
-## Outputs
+Candidate arbitration supports hijack and leak drivers. Recovery-only events can be replayed, but do not support candidate arbitration. For a scored run, install BGPy and prepare the CAIDA snapshot as described above. In the same shell, run:
 
-每个事件写在 `data/events/<event_name>/`：
+```bash
+python -m replay_verify --project-root "$work" --event-name "$event" --counterfactual
+```
 
-| File | Description |
-|------|-------------|
-| `event.json` | 输入参数 |
-| `history_rib.csv` / `rib_before_incident.csv` / `rib_after_incident.csv` | 抽取出的路由观测 |
-| `paths.json` | 事件前后路径对 |
-| `score.json` | DTW 排序后的 top-k 路径差 |
-| `root_cause_evidence.json` | 溯源抽取器原始证据 |
-| `relationship_validation.json` | 谷底无关三元组 / leak 证据（关系的唯一来源） |
-| `ownership.json` | 前缀所有权（所有权的唯一来源） |
-| `root_cause_report.json` | 溯源报告 |
-| `propagation_report.json` | 传播边后验与路径排序 |
+Read `verification_report.json` in the working event directory. Check the candidate scores, coverage, errors and decision reason. The [decision rules](replay_verify/scoring.py) use thresholds from `replay_verify/tau_table.json`. They can accept the report, recommend an override, fall back to the report, or abstain. The original report is unchanged unless you explicitly pass `--apply` and the verdict is `override`. The separate `agent.py --verify` option runs the misattribution experiment, not this command.
 
-对 `other` 类型且标准传播脚本因缺少 `leaking_as` / `attacker_as` 失败时，可改跑 `create_simple_propagation_report.py`。
+## Offline attribution experiments
+
+The [attribution scripts](experiments/attribution/) evaluate classifiers using leave-one-event-out splits. They require separate labeled event, candidate, propagation-edge and path-difference CSV exports. Those training tables and fitted models are not included. Use a separate virtual environment for these experiments because their plotting dependencies differ from BGPy's.
+
+```bash
+python -m pip install -r experiments/attribution/requirements.txt
+python experiments/attribution/train_feature_expansion.py --help
+python experiments/attribution/train_accuracy_improvement.py --help
+python experiments/attribution/run_hop_distance_replay_ablation.py --help
+```
+
+Use `attribution_candidates_extended.csv` from feature expansion as `--input` for the topology experiment. Its `attribution_candidates_relative_features.csv` is the ablation dataset; the extended CSV supplies `--labels`. Set `--feature-profile core` for the two- versus three-feature comparison. The figure script takes the ablation's `hop_distance_replay_ablation_metrics.json` via `--hop-metrics`.
 
 ## Tests
 
-```bash
-python -m unittest discover -s skills/data-process/tests -p "test_*.py"
-python -m unittest discover -s skills/detect-path-change/tests -p "test_*.py"
-python -m unittest discover -s skills/root-cause-analysis/tests -p "test_*.py"
-python -m unittest tests/test_validate_relationships.py
-```
-
-## Replay / verify
-
-`agent.py` 在 RCA 之后（或 `--replay-only`）调用 `replay_verify/invoke.py`，只传事件名：
+Run these suites from the repository root. The multi-VP tests require NumPy and SciPy. None of the suites needs a live model call or a full BGPy simulation.
 
 ```bash
-python agent.py --event-name 20241030_1316 --replay-only --dry-run
-python agent.py --event-name 20241030_1316 --replay --verify --dry-run
+python -m unittest discover -s skills/data-process/tests -p 'test_*.py'
+python -m unittest discover -s skills/detect-path-change/tests -p 'test_*.py'
+python -m unittest discover -s skills/root-cause-analysis/tests -p 'test_*.py'
+python -m unittest discover -s tests -p 'test_*.py'
+python -m unittest discover -s replay_verify/tests -p 'test_*.py'
+python -m unittest discover -s experiments/multi-vp-propagation/tests -p 'test_*.py'
 ```
 
-优先使用 `data/events/<id>/` 里已抽出的 CSV；没有则回退到 `replay_verify/01_24_anomaly_events/events/`。直接跑驱动见 [replay_verify/README.md](replay_verify/README.md)：
+## License and data use
 
-```bash
-cd replay_verify
-python -m pip install -e 02_reproduction_code
-python 02_reproduction_code/replay_20241030_1316.py \
-  --events-root 01_24_anomaly_events/events \
-  --caida-cache-dir 01_24_anomaly_events/caida_cache \
-  --output-dir outputs/reproduction/20241030_1316-dry-run \
-  --dry-run
-```
-
-因果对照与错误归因分别由 `04_error_tracing_code/run_causal_replays.py` 和 `run_misattribution_replays.py` 驱动。CAIDA 快照需放到 `replay_verify/01_24_anomaly_events/caida_cache/`。
-
-## Notes for publishing
-
-- 不要提交 `.env`、`data/bgp.db`、事件 CSV、嵌入 pickle 或 Chroma 目录。
-- `llm_provider.py` 只从环境变量读密钥；没有 `DASHSCOPE_API_KEY` 时，确定性定稿仍可运行，LLM 回退会失败。
-- 本目录是从运行时仓库抽出的骨干代码，不含 `experiments/` 与大规模 `data/events/` 产物。
-
-## License
-
-本项目采用 [MIT License](LICENSE)。内嵌的 BGPy 运行时见 [replay_verify/02_reproduction_code/LICENSE.txt](replay_verify/02_reproduction_code/LICENSE.txt)（MIT, Copyright 2020 Justin Furuness）。CAIDA 关系数据、RouteViews/RIPE RIB 转储等第三方数据仍受其各自许可约束，不随本仓库再授权。
+The project uses the [MIT License](LICENSE). The bundled BGPy runtime has its own [MIT license and attribution](replay_verify/02_reproduction_code/LICENSE.txt). Third-party routing data and CAIDA datasets remain subject to their providers' terms.

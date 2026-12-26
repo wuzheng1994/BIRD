@@ -31,6 +31,12 @@ certs/
 
 replay_verify/.venv/
 replay_verify/outputs/
+replay_verify/.cache/
+replay_verify/runs/
+replay_verify/generated/
+experiments/multi-vp-propagation/evaluation_results.json
+experiments/attribution/outputs/
+data/caida_cache/
 replay_verify/01_24_anomaly_events/caida_cache/*.txt
 replay_verify/**/__pycache__/
 replay_verify/**/*.egg-info/

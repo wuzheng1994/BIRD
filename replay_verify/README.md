@@ -15,7 +15,6 @@ python agent.py --event-name 20241030_1316 --replay --verify --dry-run
 replay_verify/
 |-- README.md
 |-- 01_24_anomaly_events/
-|   |-- event.xlsx
 |   |-- anomaly-event-info.csv
 |   |-- events/<event-id>/          # 事件 RIB / UPDATE 输入
 |   `-- caida_cache/                # 需自行放入 CAIDA 快照（未随仓库提交）

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Script-first BGP RCA runner. LLM is used only for ambiguous root-cause cases."""
+"""Run BGP evidence extraction, LLM report finalization and optional replay."""
 
 from __future__ import annotations
 
@@ -266,7 +266,7 @@ def resolve_event_args(args: argparse.Namespace) -> dict[str, str]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run the BGP RCA pipeline with scripts first; LLM only if needed"
+        description="Run the BGP RCA pipeline with LLM report finalization, or replay an existing event"
     )
     parser.add_argument("--prefix")
     parser.add_argument("--start-time")

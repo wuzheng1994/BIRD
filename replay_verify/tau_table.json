@@ -1,0 +1,50 @@
+{
+  "method": "youden-then-loeo",
+  "generated_on": "2026-10-29",
+  "tau_by_type": {
+    "hijack": {
+      "tau": 0.396,
+      "youden_j": 0.925,
+      "tpr": 1.0,
+      "fpr": 0.075,
+      "n_correct": 11,
+      "n_wrong": 200,
+      "n_events": 11
+    },
+    "leak": {
+      "tau": 0.537,
+      "youden_j": 1.0,
+      "tpr": 1.0,
+      "fpr": 0.0,
+      "n_correct": 3,
+      "n_wrong": 98,
+      "n_events": 3
+    },
+    "all": {
+      "tau": 0.396,
+      "youden_j": 0.936,
+      "tpr": 1.0,
+      "fpr": 0.064,
+      "n_correct": 14,
+      "n_wrong": 298,
+      "n_events": 14
+    }
+  },
+  "loeo": [
+    {
+      "group": "hijack",
+      "folds": 11,
+      "events_fully_separated": 4
+    },
+    {
+      "group": "leak",
+      "folds": 3,
+      "events_fully_separated": 2
+    },
+    {
+      "group": "all",
+      "folds": 14,
+      "events_fully_separated": 5
+    }
+  ]
+}
